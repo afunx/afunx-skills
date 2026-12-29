@@ -1,10 +1,16 @@
-# afunx-codereview 版本记录
+# AFunx Skills 版本记录
 
 [返回首页](README.md) · [查看 Git 标签](https://github.com/afunx/afunx-skills/tags)
 
-按版本从新到旧排列。补丁版本也记录变化，仅主版本和次版本升级时创建标签。
+每个技能独立版本，按发布时间倒序排列。补丁版本也记录变化，仅主版本和次版本升级时创建标签。
 
-## v1.0.0
+## afunx-codex-clean v1.0.0
+
+- 新增 `afunx codexclean`，默认预览 30 天以前的会话和缓存，可指定正整数天数。
+- 每次清理前单独确认，保护当前、置顶和运行中的会话。
+- 安装器支持两个技能，首次发布和后续主次版本标签统一使用 `技能名-vX.Y.Z`。
+
+## afunx-codereview v1.0.0
 
 首次发布，以下为后续版本的对比基线。
 

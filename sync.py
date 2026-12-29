@@ -15,7 +15,11 @@ ROOT = Path(__file__).resolve().parent
 NAME = "afunx-codereview"
 REPO = "afunx/afunx-skills"
 URL = f"https://github.com/{REPO}.git"
-ALLOWED = {f"{NAME}/SKILL.md", f"{NAME}/agents/openai.yaml", "version.md"}
+CLEAN = "afunx-codex-clean"
+SKILLS = {
+    NAME: {"SKILL.md", "agents/openai.yaml"},
+    CLEAN: {"SKILL.md", "agents/openai.yaml", "scripts/clean.py", "scripts/threads.js"},
+}
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_TRACE")}
 ENV.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
 for key in ("GIT_ASKPASS", "SSH_ASKPASS", "GIT_CURL_VERBOSE"):
@@ -75,18 +79,18 @@ def send(token, dry_run, *, refs=("main",)):
         env=dict(ENV, AFUNX_AUTH=header))
 
 
-def version(ref):
-    content = git("show", f"{ref}:{NAME}/SKILL.md")
+def version(ref, skill):
+    content = git("show", f"{ref}:{skill}/SKILL.md")
     matches = re.findall(rb"^Version: v(\d+)\.(\d+)\.(\d+)\r?$", content, re.M)
     require(len(matches) == 1, "Missing or ambiguous skill version.")
     return tuple(map(int, matches[0]))
 
 
-def release_tag(previous, current):
+def release_tag(skill, previous, current):
     require(current > previous, "Confirm a higher skill version first.")
     if current[:2] == previous[:2]:
         return None
-    return "v" + ".".join(map(str, current))
+    return skill + "-v" + ".".join(map(str, current))
 
 
 def publish(token, head, tag):
@@ -109,8 +113,8 @@ def publish(token, head, tag):
     print("https://github.com/" + REPO + "/commit/" + sha)
 
 
-def check_notes(current):
-    title = "## v" + ".".join(map(str, current))
+def check_notes(skill, current):
+    title = "## " + skill + " v" + ".".join(map(str, current))
     notes = git("show", "HEAD:version.md").decode().splitlines()
     old = git("show", "origin/main:version.md").decode().splitlines()
     require(notes.count(title) == 1 and title not in old, "Add a unique version.md entry.")
@@ -129,11 +133,15 @@ def push():
     require(git("rev-list", "--parents", "-1", "HEAD").split() ==
             [head, git("rev-parse", "origin/main")], "Expected one rebased commit.")
     paths = git("diff", "--name-only", "--no-renames", "origin/main", "HEAD").decode().splitlines()
-    require("version.md" in paths and set(paths) <= ALLOWED, "Include only skill files and version.md.")
+    changed = [skill for skill in SKILLS if skill + "/SKILL.md" in paths]
+    require(len(changed) == 1, "Update exactly one skill per commit.")
+    skill = changed[0]
+    allowed = {skill + "/" + path for path in SKILLS[skill]} | {"version.md"}
+    require("version.md" in paths and set(paths) <= allowed, "Unexpected files or missing notes.")
     git("diff", "--check", "origin/main", "HEAD")
-    current = version("HEAD")
-    tag = release_tag(version("origin/main"), current)
-    check_notes(current)
+    current = version("HEAD", skill)
+    tag = release_tag(skill, version("origin/main", skill), current)
+    check_notes(skill, current)
     publish(token, head, tag)
 
 
@@ -148,7 +156,10 @@ def updated_rules(original, block):
         body, _, after = rest.partition(end)
         old = (start + body + end).replace(b"\r\n", b"\n")
         # Upgrade only the exact block from the original installer.
-        if hashlib.sha256(old).hexdigest() == "7bb5fd1eec83c5d4698016e494ac04b20ad4c3caacfe0dda05e8eac871b0ed84":
+        if hashlib.sha256(old).hexdigest() in {
+            "7bb5fd1eec83c5d4698016e494ac04b20ad4c3caacfe0dda05e8eac871b0ed84",
+            "0f89d3289245a67f7515fe1b1b11cabeca0c33069c63b5c1e7e45705c881d26a",
+        }:
             return before + block.encode() + after
     require("<!-- afunx-owner-sync" not in text and
             "本机 Codex 更新 afunx-codereview 后自动同步" not in text,
@@ -156,30 +167,35 @@ def updated_rules(original, block):
     return original + (b"\n\n" if original else b"") + block.encode() + b"\n"
 
 
+def create_link(link, target):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; New-Item -ItemType Junction "
+                        "-Path $env:AFUNX_LINK -Target $env:AFUNX_TARGET | Out-Null"],
+                       env=dict(ENV, AFUNX_LINK=str(link), AFUNX_TARGET=str(target)), check=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 def install(home):
-    target = ROOT / NAME
-    link = home / "skills" / NAME
+    links = [(home / "skills" / name, ROOT / name) for name in SKILLS]
     rules = home / "AGENTS.md"
     require(not (home / "AGENTS.override.md").exists(), "Review AGENTS.override.md first.")
     require(not rules.is_symlink(), "Review AGENTS.md symlink first.")
-    require(target.resolve() == target and all((ROOT / p).is_file() for p in ALLOWED),
-            "Unexpected skill layout.")
+    for link, target in links:
+        require(target.resolve() == target and all((target / p).is_file() for p in SKILLS[target.name]),
+                "Unexpected skill layout.")
+        if os.path.lexists(link):
+            require(link.resolve(strict=True) == target, "Existing skill differs. Back it up first.")
     original = rules.read_bytes() if rules.exists() else b""
     require((ROOT / "review_check.py").is_file(), "Missing review_check.py.")
     block = (ROOT / "owner-sync.md").read_text(encoding="utf-8").strip()
     updated = updated_rules(original, block)
-    if os.path.lexists(link):
-        require(link.resolve(strict=True) == target, "Existing skill differs. Back it up first.")
-    else:
-        link.parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                            "$ErrorActionPreference='Stop'; New-Item -ItemType Junction "
-                            "-Path $env:AFUNX_LINK -Target $env:AFUNX_TARGET | Out-Null"],
-                           env=dict(ENV, AFUNX_LINK=str(link), AFUNX_TARGET=str(target)), check=True)
-        else:
-            link.symlink_to(target, target_is_directory=True)
-    require(link.resolve(strict=True) == target, "Skill link verification failed.")
+    for link, target in links:
+        if not os.path.lexists(link):
+            create_link(link, target)
+        require(link.resolve(strict=True) == target, "Skill link verification failed.")
     if updated != original:
         with tempfile.NamedTemporaryFile(dir=home, delete=False) as tmp:
             tmp.write(updated)

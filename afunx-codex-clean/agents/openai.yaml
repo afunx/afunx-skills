@@ -1,0 +1,3 @@
+interface:
+  display_name: "AFunx Codex Clean"
+  short_description: "Preview and confirm cleanup of old Codex chats and cache"

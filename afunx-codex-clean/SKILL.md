@@ -1,26 +1,27 @@
 ---
 name: afunx-codex-clean
-description: "Run only for the standalone command afunx codexclean or afunx codexclean N. Preview local Codex cache and inactive ordinary and archived sessions older than N days (default 30). Require fresh explicit user confirmation before every cleanup."
+description: "Run only for the standalone command afunx codexclean or afunx codexclean N. Preview local Codex cache, temporary files and inactive ordinary and archived sessions older than N days (default 30). Require fresh explicit user confirmation before every cleanup."
 ---
 
 # AFunx Codex Clean
 
-Version: v1.0.0
+Version: v1.0.1
 
 ## 触发与范围
 
 仅当用户整条消息去除首尾空白后匹配 `^afunx codexclean(?: +([1-9][0-9]*))?$` 才启动。没有参数取 30，`afunx codexclean 7` 取 7。只接受正整数天数，非法参数说明用法并停止，不回退到默认值。说明、引用、修改本技能、定时任务和其他技能的调用均不触发。
 
-- 范围为本机当前 Codex 可列出的所有项目的普通和归档交互会话，以及 CODEX_HOME（默认 ~/.codex）下 cache 内的普通文件。按预览时刻向前 N × 24 小时，严格早于截止时间才入选。会话取创建和最后更新中较晚的时间，缓存取最后修改时间。
-- 保护当前、置顶、运行中及状态不明的会话。不可确认当前线程、置顶列表、分页或 CLI 删除能力时，不删除会话。会话列表缺少的记录不能推测补齐。缓存跳过链接、重解析点和多重硬链接。
+- 范围为本机当前 Codex 可列出的所有项目的普通和归档交互会话，以及下述范围内的缓存和临时文件。按预览时刻向前 N × 24 小时，严格早于截止时间才入选。会话取创建和最后更新中较晚的时间，文件取最后修改时间。
+- Windows 文件范围仅限已核验的个人 .codex 下 cache、tmp、.tmp，以及各固定盘根目录或当前用户对应目录下的独立 .codextemp。其他 .codex 根路径可由 AFUNX_CODEX_HOMES 指定。只由脚本按清单筛选，严禁临时扩大范围、删除目录或扫描系统临时目录。保留插件、锁、链接、占用中及不能独占复核的文件。其他系统文件清理不可用时明确告知。
+- 保护当前、置顶、运行中及状态不明的会话。不可确认当前线程、置顶列表、分页或 CLI 删除能力时，不删除会话。会话列表缺少的记录不能推测补齐。文件跳过链接、重解析点和多重硬链接。
 - 不碰账号、配置、项目、其他目录、SQLite 或会话文件。不得手动删 JSONL、改数据库或将归档冒充删除。只通过 Codex 官方 CLI 删除已核准 UUID。不要打印会话内容、标题、ID、路径明细或凭据。
 
 ## 每次执行都要单独确认
 
-1. 先只读预览。使用下面的执行方式运行 `preview`。告知天数、截止时间与时区、普通及归档会话数、缓存数量与大小，说明会话永久删除不可恢复。会话不可用时明确标记，不能写成 0。无可清理项目时结束。
-2. 必须在本次预览之后单独询问用户“确认永久删除上述范围内的会话和缓存吗？”，若仅有缓存则只询问缓存。优先使用交互确认工具，默认选取消。保持当前任务等待答复。原始命令、之前的同意、笼统授权或命令内写的确认都不算。拒绝、含糊、超时或更换天数时执行 `cancel` 并停止。没有明确确认绝对不能执行删除。
+1. 先只读预览。使用下面的执行方式运行 `preview`。告知天数、截止时间与时区、普通及归档会话数、按盘符和目录分组的文件数量与大小（groups）、因占用或身份核验跳过的候选数（protected），说明会话永久删除不可恢复。会话不可用时明确标记，不能写成 0。无可清理项目时结束。
+2. 必须在本次预览之后单独询问用户“确认永久删除上述范围内的会话和文件吗？”，仅询问预览中实际入选的类别。优先使用交互确认工具，默认选取消。保持当前任务等待答复。原始命令、之前的同意、笼统授权或命令内写的确认都不算。拒绝、含糊、超时或更换天数时执行 `cancel` 并停止。没有明确确认绝对不能执行删除。
 3. 仅在本次明确确认后，用相同天数运行一次 `confirmed`。计划仅保存在当前工具会话内，15 分钟过期，执行即失效。计划丢失、范围变化、执行中断时停止；任何重试都要重新预览并重新询问。严禁直接单独调用 Python 删除参数。
-4. 报告实际删除的会话数、缓存文件数、字节数和跳过项。如返回 stopped，说明已报告成功的数量及剩余未核验，不自动重试。无后台清理。
+4. 报告实际删除的会话数、各组文件数、字节数和跳过项。如返回 stopped，说明已报告成功的数量及剩余未核验，不自动重试。无后台清理。
 
 ## 执行方式
 

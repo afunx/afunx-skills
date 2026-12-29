@@ -1,5 +1,6 @@
 """Bounded local operations for the Codex skill. Never edit chat databases."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -14,49 +15,204 @@ def regular(info, kind):
     return kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def inventory(home, cutoff):
-    root = home / "cache"
-    files = {}
-    if not os.path.lexists(root):
-        return files
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def plain(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("Unexpected path")
+    for parent in path.parents:
+        if not regular(parent.lstat(), stat.S_ISDIR):
+            raise ValueError("Unsafe parent")
+    info = path.lstat()
+    if not regular(info, stat.S_ISREG) or info.st_nlink != 1 or not info.st_ino:
+        raise ValueError("Not a single regular file")
+    return identity(info)
+
+
+@contextmanager
+def exclusive(path, expected, delete=False):
+    """Windows denies competing opens until this handle is closed."""
+    if os.name != "nt" or plain(path) != expected:
+        raise ValueError("Cannot verify file")
+    import ctypes as ct
+    import msvcrt
+    from ctypes import wintypes as w
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    create.restype = w.HANDLE
+    # GENERIC_READ, optional DELETE, zero sharing, OPEN_EXISTING, OPEN_REPARSE_POINT
+    handle = create(str(path), 0x80000000 | (0x10000 if delete else 0), 0,
+                    None, 3, 0x00200000, None)
+    if handle == w.HANDLE(-1).value:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except Exception:
+        kernel.CloseHandle(w.HANDLE(handle))
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        final = ct.create_unicode_buffer(32768)
+        length = kernel.GetFinalPathNameByHandleW(w.HANDLE(handle), final, len(final), 0)
+        info = os.fstat(fd)
+        if (not 0 < length < len(final) or Path(final.value.removeprefix("\\\\?\\")) != path
+                or not regular(info, stat.S_ISREG) or info.st_nlink != 1
+                or identity(info) != expected):
+            raise ValueError("File changed")
+        yield stream
+        if delete:
+            # FileDispositionInfo applies to this exact object, never a reopened pathname.
+            flag = ct.c_ubyte(1)
+            if not kernel.SetFileInformationByHandle(w.HANDLE(handle), 4, ct.byref(flag), 1):
+                raise ct.WinError(ct.get_last_error())
+
+
+AREAS = ("cache", "tmp", ".tmp")
+# Exclude installed tools, cloned plugins and runtime locks, even when stale.
+PROTECTED = {"marketplaces", "bundled-marketplaces", "plugins", "node_modules",
+             "site-packages", ".git", ".venv", "venv", "skills", "sessions", "attachments"}
+TEMP_TYPES = {".tmp", ".temp", ".part", ".log", ".trace", ".png", ".jpg",
+              ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm", ".txt", ".csv",
+              ".json", ".jsonl", ".html", ".xml", ".zip", ".wav", ".bin"}
+RESERVED = {"auth.json", "config.toml", "session_index.jsonl", "credentials.json"}
+
+
+def local_drives():
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = letter + ":\\"
+            if kernel.GetDriveTypeW(ctypes.c_wchar_p(root)) == 3:  # DRIVE_FIXED
+                yield Path(root)
+
+
+def locations():
+    profile = Path.home()
+    fixed = list(local_drives())
+    parents = {profile}
+    for drive in fixed:
+        parents.update((drive, drive / profile.relative_to(profile.anchor),
+                        drive / "Users" / profile.name))
+    return fixed, parents
+
+
+def homes(fixed, parents):
+    profile = Path.home()
+    primary = profile / ".codex"
+    candidates = {primary}
+    if os.getenv("CODEX_HOME"):
+        candidates.add(Path(os.environ["CODEX_HOME"]).expanduser())
+    candidates.update(Path(item).expanduser() for item in
+                      os.getenv("AFUNX_CODEX_HOMES", "").split(os.pathsep) if item)
+    candidates.update(parent / ".codex" for parent in parents)
+    for path in sorted(candidates):
+        try:
+            if (not path.is_absolute() or path.name.lower() != ".codex"
+                    or (os.name == "nt" and Path(path.anchor) not in fixed)
+                    or path.resolve(strict=True) != path
+                    or not regular(path.lstat(), stat.S_ISDIR)):
+                continue
+            # A project's .codex config alone does not identify a personal Codex home.
+            if not ((path / "config.toml").is_file() or (path / "installation_id").is_file()):
+                continue
+            if not ((path / "sessions").is_dir() or (path / "session_index.jsonl").is_file()
+                    or (path / "skills").is_dir()):
+                continue
+            yield path
+        except (OSError, RuntimeError):
+            continue
+
+
+def roots():
+    fixed, parents = locations()
+    for home in homes(fixed, parents):
+        for area in AREAS:
+            yield home / area
+    for parent in sorted(parents):
+        if Path(parent.anchor) in fixed:
+            yield parent / ".codextemp"
+
+
+def blocked(name):
+    name = name.lower()
+    return (name in PROTECTED or name in RESERVED or name.startswith(("plugins-clone-", "codex-arg0"))
+            or name.endswith((".lock", ".lck", ".pid", ".sock", ".sqlite", ".db", "-wal", "-shm")))
+
+
+def inventory(root, cutoff):
     stack = [root]
     while stack:
         folder = stack.pop()
-        if not regular(folder.lstat(), stat.S_ISDIR) or folder.resolve() != folder:
-            continue
-        for path in folder.iterdir():
-            info = path.lstat()
-            if regular(info, stat.S_ISDIR):
-                stack.append(path)
-            elif (regular(info, stat.S_ISREG) and info.st_nlink == 1
-                  and 0 < info.st_mtime_ns < cutoff * 10**9):
-                files[path] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-    return files
-
-
-def cache(home, cutoff, expected=None):
-    files = inventory(home, cutoff)
-    signature = hashlib.sha256(json.dumps(
-        [cutoff, sorted((str(p), *meta) for p, meta in files.items())]).encode()).hexdigest()
-    if expected is None:
-        return dict(files=len(files), bytes=sum(v[2] for v in files.values()), digest=signature)
-    if expected != signature:
-        raise SystemExit("Cache changed. Preview and confirm again.")
-    removed = size = skipped = 0
-    for path, before in files.items():
         try:
-            info = path.lstat()
-            if (path.resolve(strict=True) != path or not regular(info, stat.S_ISREG)
-                    or info.st_nlink != 1 or
-                    (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != before):
+            if not regular(folder.lstat(), stat.S_ISDIR) or folder.resolve() != folder:
+                continue
+            children = list(folder.iterdir())
+            if any(p.name.lower() == ".git" for p in children):
+                continue
+            if folder != root and any(blocked(p.name) for p in children):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        for path in children:
+            if blocked(path.name):
+                continue
+            try:
+                info = path.lstat()
+                if regular(info, stat.S_ISDIR):
+                    stack.append(path)
+                elif (regular(info, stat.S_ISREG) and info.st_nlink == 1
+                      and 0 < info.st_mtime_ns < cutoff * 10**9
+                      and (root.name == "cache" or path.suffix.lower() in TEMP_TYPES)):
+                    yield path, identity(info)
+            except OSError:
+                continue
+
+
+def files_plan(roots, cutoff, expected=None):
+    files, groups = {}, {}
+    skipped = 0
+    for root in sorted(set(roots)):
+        if root.name == ".codextemp":
+            label = ".codextemp"
+        elif root.name in AREAS and root.parent.name.lower() == ".codex":
+            label = ".codex/" + root.name
+        else:
+            continue
+        group = (root.drive or "/") + " " + label
+        for path, meta in inventory(root, cutoff):
+            try:
+                with exclusive(path, meta):
+                    pass
+            except (OSError, ValueError, RuntimeError):
                 skipped += 1
                 continue
-            path.unlink()
+            files[path] = (group, meta)
+            counts = groups.setdefault(group, dict(files=0, bytes=0))
+            counts["files"] += 1
+            counts["bytes"] += meta[2]
+    signature = hashlib.sha256(json.dumps(
+        [cutoff, sorted((str(p), *v) for p, v in files.items())]).encode()).hexdigest()
+    if expected is None:
+        return dict(files=len(files), bytes=sum(v[1][2] for v in files.values()),
+                    groups=groups, protected=skipped, digest=signature,
+                    fileCleanup=os.name == "nt")
+    if expected != signature:
+        raise SystemExit("File selection changed. Preview and confirm again.")
+    removed = size = failed = 0
+    for path, (group, before) in files.items():
+        try:
+            with exclusive(path, before, delete=True):
+                pass
             removed += 1
-            size += info.st_size
-        except OSError:
-            skipped += 1
-    return dict(removed=removed, bytes=size, skipped=skipped)
+            size += before[2]
+        except (OSError, ValueError, RuntimeError):
+            failed += 1
+            groups[group]["files"] -= 1
+            groups[group]["bytes"] -= before[2]
+    return dict(removed=removed, bytes=size, skipped=failed, protected=skipped, groups=groups)
 
 
 def current():
@@ -91,8 +247,7 @@ def main():
     if args.confirmed_session is not None:
         delete_session(args.confirmed_session)
         return
-    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve(strict=True)
-    result = cache(home, cutoff, args.confirmed_cache)
+    result = files_plan(roots(), cutoff, args.confirmed_cache)
     if not applying:
         try:
             result["current"] = current()

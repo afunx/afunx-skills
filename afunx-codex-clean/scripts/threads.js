@@ -57,7 +57,8 @@ async function cleanup(days, run, action = "preview") {
     if (info.files || sessions?.length)
       store(key, {days, at:info.at, current:info.current, digest:info.digest, sessions});
     return {days, cutoffUTC:new Date(info.cutoff*1000).toISOString(),
-      cacheFiles:info.files, cacheBytes:info.bytes, sessionsAvailable:sessions !== null,
+      files:info.files, bytes:info.bytes, groups:info.groups, protected:info.protected,
+      fileCleanup:info.fileCleanup, sessionsAvailable:sessions !== null,
       ordinary:sessions?.filter(t=>!t.archived).length, archived:sessions?.filter(t=>t.archived).length};
   }
   if (info.current !== pending.current || info.digest !== pending.digest ||
@@ -78,8 +79,8 @@ async function cleanup(days, run, action = "preview") {
       const remaining = new Set((await scan()).map(t=>t.id));
       if (sessions.some(t=>remaining.has(t.id))) throw Error("Recheck deletion");
     }
-    const cache = JSON.parse(await run([...args, "--confirmed-cache", pending.digest]));
-    return {sessionsDeleted:deleted, cache};
+    const files = JSON.parse(await run([...args, "--confirmed-cache", pending.digest]));
+    return {sessionsDeleted:deleted, files};
   } catch {
     return {sessionsReportedDeleted:deleted, stopped:true, verifyBeforeRetry:true};
   }

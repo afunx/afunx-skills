@@ -1,6 +1,7 @@
 """Install Codex rules and authenticate the owner of afunx/afunx-skills."""
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 NAME = "afunx-codereview"
 REPO = "afunx/afunx-skills"
 URL = f"https://github.com/{REPO}.git"
-ALLOWED = {f"{NAME}/SKILL.md", f"{NAME}/agents/openai.yaml"}
+ALLOWED = {f"{NAME}/SKILL.md", f"{NAME}/agents/openai.yaml", "version.md"}
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_TRACE")}
 ENV.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
 for key in ("GIT_ASKPASS", "SSH_ASKPASS", "GIT_CURL_VERBOSE"):
@@ -64,13 +65,13 @@ def verify():
     return token
 
 
-def send(token, dry_run):
+def send(token, dry_run, *, refs=("main",)):
     # Keep the verified credential out of argv, files and diagnostic output.
     header = "Authorization: Basic " + base64.b64encode(("afunx:" + token).encode()).decode()
     git("-c", "credential.helper=", "-c", "http.extraHeader=",
         "-c", "http.followRedirects=false", "-c", "push.followTags=false",
         "--config-env=http.https://github.com/.extraHeader=AFUNX_AUTH",
-        "push", *(["--dry-run"] if dry_run else []), "origin", "main",
+        "push", "--atomic", *(["--dry-run"] if dry_run else []), "origin", *refs,
         env=dict(ENV, AFUNX_AUTH=header))
 
 
@@ -81,6 +82,46 @@ def version(ref):
     return tuple(map(int, matches[0]))
 
 
+def release_tag(previous, current):
+    require(current > previous, "Confirm a higher skill version first.")
+    if current[:2] == previous[:2]:
+        return None
+    return "v" + ".".join(map(str, current))
+
+
+def publish(token, head, tag):
+    # Pin both refs to the reviewed SHA. No local tag if the push fails.
+    sha = head.decode()
+    refs = [sha + ":refs/heads/main"]
+    if tag:
+        ref = "refs/tags/" + tag
+        require(not git("ls-remote", "origin", ref) and not git("tag", "--list", tag),
+                "Tag already exists. Inspect it before publishing.")
+        refs.append(sha + ":" + ref)
+    send(token, False, refs=refs)
+    require(git("ls-remote", "origin", "refs/heads/main").split()[0] == head,
+            "Remote HEAD differs. Inspect before retrying.")
+    if tag:
+        require(git("ls-remote", "origin", ref).split()[0] == head,
+                "Remote tag differs. Inspect before retrying.")
+        git("tag", "--no-sign", tag, sha)
+        print("Published tag " + tag)
+    print("https://github.com/" + REPO + "/commit/" + sha)
+
+
+def check_notes(current):
+    title = "## v" + ".".join(map(str, current))
+    notes = git("show", "HEAD:version.md").decode().splitlines()
+    old = git("show", "origin/main:version.md").decode().splitlines()
+    require(notes.count(title) == 1 and title not in old, "Add a unique version.md entry.")
+    start = notes.index(title)
+    require(not any(line.startswith("## ") for line in notes[:start]), "Put the latest version first.")
+    end = next((i for i in range(start + 1, len(notes)) if notes[i].startswith("## ")), len(notes))
+    require(any(line.startswith("- ") and line[2:].strip() for line in notes[start + 1:end]),
+            "Describe the changes since the previous version.")
+    require(notes[:start] + notes[end:] == old, "Preserve previous version.md entries.")
+
+
 def push():
     token = verify()
     require(not git("status", "--porcelain"), "Working tree must be clean.")
@@ -88,13 +129,31 @@ def push():
     require(git("rev-list", "--parents", "-1", "HEAD").split() ==
             [head, git("rev-parse", "origin/main")], "Expected one rebased commit.")
     paths = git("diff", "--name-only", "--no-renames", "origin/main", "HEAD").decode().splitlines()
-    require(paths and set(paths) <= ALLOWED, "Only skill files can be synced.")
+    require("version.md" in paths and set(paths) <= ALLOWED, "Include only skill files and version.md.")
     git("diff", "--check", "origin/main", "HEAD")
-    require(version("HEAD") > version("origin/main"), "Confirm a higher skill version first.")
-    send(token, False)
-    require(git("ls-remote", "origin", "refs/heads/main").split()[0] == head,
-            "Remote HEAD differs. Inspect before retrying.")
-    print("https://github.com/" + REPO + "/commit/" + head.decode())
+    current = version("HEAD")
+    tag = release_tag(version("origin/main"), current)
+    check_notes(current)
+    publish(token, head, tag)
+
+
+def updated_rules(original, block):
+    text = original.decode("utf-8-sig").replace("\r\n", "\n")
+    if block in text:
+        return original
+    start = b"<!-- afunx-owner-sync begin -->"
+    end = b"<!-- afunx-owner-sync end -->"
+    if original.count(start) == original.count(end) == 1:
+        before, _, rest = original.partition(start)
+        body, _, after = rest.partition(end)
+        old = (start + body + end).replace(b"\r\n", b"\n")
+        # Upgrade only the exact block from the original installer.
+        if hashlib.sha256(old).hexdigest() == "7bb5fd1eec83c5d4698016e494ac04b20ad4c3caacfe0dda05e8eac871b0ed84":
+            return before + block.encode() + after
+    require("<!-- afunx-owner-sync" not in text and
+            "本机 Codex 更新 afunx-codereview 后自动同步" not in text,
+            "Existing sync rules differ. Review and merge manually.")
+    return original + (b"\n\n" if original else b"") + block.encode() + b"\n"
 
 
 def install(home):
@@ -106,12 +165,9 @@ def install(home):
     require(target.resolve() == target and all((ROOT / p).is_file() for p in ALLOWED),
             "Unexpected skill layout.")
     original = rules.read_bytes() if rules.exists() else b""
-    text = original.decode("utf-8-sig").replace("\r\n", "\n")
+    require((ROOT / "review_check.py").is_file(), "Missing review_check.py.")
     block = (ROOT / "owner-sync.md").read_text(encoding="utf-8").strip()
-    if block not in text:
-        require("<!-- afunx-owner-sync" not in text and
-                "本机 Codex 更新 afunx-codereview 后自动同步" not in text,
-                "Existing sync rules differ. Review and merge manually.")
+    updated = updated_rules(original, block)
     if os.path.lexists(link):
         require(link.resolve(strict=True) == target, "Existing skill differs. Back it up first.")
     else:
@@ -124,9 +180,9 @@ def install(home):
         else:
             link.symlink_to(target, target_is_directory=True)
     require(link.resolve(strict=True) == target, "Skill link verification failed.")
-    if block not in text:
+    if updated != original:
         with tempfile.NamedTemporaryFile(dir=home, delete=False) as tmp:
-            tmp.write(original + (b"\n\n" if original else b"") + block.encode() + b"\n")
+            tmp.write(updated)
         path = Path(tmp.name)
         try:
             require((rules.read_bytes() if rules.exists() else b"") == original,

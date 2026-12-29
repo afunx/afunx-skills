@@ -5,21 +5,14 @@ import hashlib
 import http.client
 import json
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parent
-NAME = "afunx-codereview"
+from skill_check import ROOT, URL, Skip, catalog, version
+
 REPO = "afunx/afunx-skills"
-URL = f"https://github.com/{REPO}.git"
-CLEAN = "afunx-codex-clean"
-SKILLS = {
-    NAME: {"SKILL.md", "agents/openai.yaml"},
-    CLEAN: {"SKILL.md", "agents/openai.yaml", "scripts/clean.py", "scripts/threads.js"},
-}
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_TRACE")}
 ENV.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
 for key in ("GIT_ASKPASS", "SSH_ASKPASS", "GIT_CURL_VERBOSE"):
@@ -79,13 +72,6 @@ def send(token, dry_run, *, refs=("main",)):
         env=dict(ENV, AFUNX_AUTH=header))
 
 
-def version(ref, skill):
-    content = git("show", f"{ref}:{skill}/SKILL.md")
-    matches = re.findall(rb"^Version: v(\d+)\.(\d+)\.(\d+)\r?$", content, re.M)
-    require(len(matches) == 1, "Missing or ambiguous skill version.")
-    return tuple(map(int, matches[0]))
-
-
 def release_tag(skill, previous, current):
     require(current > previous, "Confirm a higher skill version first.")
     if current[:2] == previous[:2]:
@@ -133,10 +119,11 @@ def push():
     require(git("rev-list", "--parents", "-1", "HEAD").split() ==
             [head, git("rev-parse", "origin/main")], "Expected one rebased commit.")
     paths = git("diff", "--name-only", "--no-renames", "origin/main", "HEAD").decode().splitlines()
-    changed = [skill for skill in SKILLS if skill + "/SKILL.md" in paths]
+    skills = catalog("origin/main")
+    changed = [skill for skill in skills if skill + "/SKILL.md" in paths]
     require(len(changed) == 1, "Update exactly one skill per commit.")
     skill = changed[0]
-    allowed = {skill + "/" + path for path in SKILLS[skill]} | {"version.md"}
+    allowed = {skill + "/" + path for path in skills[skill]} | {"version.md"}
     require("version.md" in paths and set(paths) <= allowed, "Unexpected files or missing notes.")
     git("diff", "--check", "origin/main", "HEAD")
     current = version("HEAD", skill)
@@ -157,6 +144,7 @@ def updated_rules(original, block):
         old = (start + body + end).replace(b"\r\n", b"\n")
         # Upgrade only the exact block from the original installer.
         if hashlib.sha256(old).hexdigest() in {
+            "fa0f00d61ae2c6331dab82822460bd132e2b42545800b4d961472494efa76c60",
             "7bb5fd1eec83c5d4698016e494ac04b20ad4c3caacfe0dda05e8eac871b0ed84",
             "0f89d3289245a67f7515fe1b1b11cabeca0c33069c63b5c1e7e45705c881d26a",
         }:
@@ -179,17 +167,20 @@ def create_link(link, target):
 
 
 def install(home):
-    links = [(home / "skills" / name, ROOT / name) for name in SKILLS]
+    skills = catalog("HEAD")
+    links = [(home / "skills" / name, ROOT / name) for name in sorted(skills)]
     rules = home / "AGENTS.md"
     require(not (home / "AGENTS.override.md").exists(), "Review AGENTS.override.md first.")
     require(not rules.is_symlink(), "Review AGENTS.md symlink first.")
     for link, target in links:
-        require(target.resolve() == target and all((target / p).is_file() for p in SKILLS[target.name]),
+        version("HEAD", target.name)
+        require(target.resolve() == target and all(
+            (target / p).is_file() and (target / p).resolve() == target / p
+            for p in skills[target.name]),
                 "Unexpected skill layout.")
         if os.path.lexists(link):
             require(link.resolve(strict=True) == target, "Existing skill differs. Back it up first.")
     original = rules.read_bytes() if rules.exists() else b""
-    require((ROOT / "review_check.py").is_file(), "Missing review_check.py.")
     block = (ROOT / "owner-sync.md").read_text(encoding="utf-8").strip()
     updated = updated_rules(original, block)
     for link, target in links:
@@ -206,7 +197,7 @@ def install(home):
             os.replace(path, rules)
         finally:
             path.unlink(missing_ok=True)
-    print("Installed. Start a new Codex session.")
+    print("Installed: " + ", ".join(sorted(skills)) + ". Start a new Codex session.")
 
 
 def main():
@@ -226,6 +217,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except Skip as exc:
+        sys.exit(str(exc))
     except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError,
             http.client.HTTPException) as exc:
         sys.exit(f"Operation stopped ({type(exc).__name__}). Check setup and connectivity.")

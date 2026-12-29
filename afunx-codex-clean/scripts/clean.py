@@ -128,8 +128,21 @@ def homes(fixed, parents):
             continue
 
 
+def user_temp():
+    # Never follow TEMP/TMP overrides into another user's or a system directory.
+    return Path.home() / "AppData" / "Local" / "Temp"
+
+
 def roots():
     fixed, parents = locations()
+    temp = user_temp()
+    if os.name == "nt" and Path(temp.anchor) in fixed:
+        try:
+            if (temp.resolve(strict=True) == temp
+                    and all(regular(p.lstat(), stat.S_ISDIR) for p in (temp, *temp.parents))):
+                yield temp
+        except (OSError, RuntimeError):
+            pass
     for home in homes(fixed, parents):
         for area in AREAS:
             yield home / area
@@ -177,7 +190,9 @@ def files_plan(roots, cutoff, expected=None):
     files, groups = {}, {}
     skipped = 0
     for root in sorted(set(roots)):
-        if root.name == ".codextemp":
+        if os.name == "nt" and root == user_temp():
+            label = "AppData/Local/Temp"
+        elif root.name == ".codextemp":
             label = ".codextemp"
         elif root.name in AREAS and root.parent.name.lower() == ".codex":
             label = ".codex/" + root.name

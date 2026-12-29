@@ -5,7 +5,7 @@ description: "Run only for the standalone command afunx codexclean or afunx code
 
 # AFunx Codex Clean
 
-Version: v1.0.1
+Version: v1.0.2
 
 ## 触发与范围
 
@@ -18,10 +18,16 @@ Version: v1.0.1
 
 ## 每次执行都要单独确认
 
-1. 先只读预览。使用下面的执行方式运行 `preview`。告知天数、截止时间与时区、普通及归档会话数、按盘符和目录分组的文件数量与大小（groups）、因占用或身份核验跳过的候选数（protected），说明会话永久删除不可恢复。会话不可用时明确标记，不能写成 0。无可清理项目时结束。
+1. 先只读预览。使用下面的执行方式运行 `preview`。告知天数、截止时间与时区、普通及归档会话数、按盘符和目录分组的文件数量与大小（groups）、因占用或身份核验跳过的候选数（protected），说明会话永久删除不可恢复。会话不可用时明确标记并解释 sessionIssue。blockedOrdinary、blockedArchived 为受阻的过期候选数，不在确认范围内。未知数量不能写成 0。若仅文件可清理，只请求文件确认，恢复后也不能补删会话。无可清理项目时结束。
 2. 必须在本次预览之后单独询问用户“确认永久删除上述范围内的会话和文件吗？”，仅询问预览中实际入选的类别。优先使用交互确认工具，默认选取消。保持当前任务等待答复。原始命令、之前的同意、笼统授权或命令内写的确认都不算。拒绝、含糊、超时或更换天数时执行 `cancel` 并停止。没有明确确认绝对不能执行删除。
 3. 仅在本次明确确认后，用相同天数运行一次 `confirmed`。计划仅保存在当前工具会话内，15 分钟过期，执行即失效。计划丢失、范围变化、执行中断时停止；任何重试都要重新预览并重新询问。严禁直接单独调用 Python 删除参数。
-4. 报告实际删除的会话数、各组文件数、字节数和跳过项。如返回 stopped，说明已报告成功的数量及剩余未核验，不自动重试。无后台清理。
+4. 报告实际删除的会话数、各组文件数、字节数和跳过项。如返回 stopped，说明错误阶段 stage、失败序号 sessionNumber、计划数量、CLI 报告成功数量、列表核实数量、文件阶段是否开始。未核实不能当作删除成功，未开始不能写成失败。不得自动重试，无后台清理。
+
+## 故障说明
+
+- 用中文说明 sessionIssue 或 error 中的原因。列出可用的组件文件名、Windows 错误码、CLI 退出码、超时秒数等，不回显原始 stderr、会话内容、完整路径、标识或凭据。
+- Windows 32 表示共享冲突，33 表示锁冲突，5 表示拒绝访问。提示先保存工作，退出其他访问同一 Codex 数据的实例，必要时正常重启 Codex，再重新预览。不能确定占用进程时不要猜测。禁止结束进程、删除锁文件、修改数据库或绕过保护。
+- 未知错误说明哪些信息可核实。如预览失败，不能请求删除确认。执行中断后每次重试都需要新的预览和确认。
 
 ## 执行方式
 
@@ -33,7 +39,10 @@ const run = async args => {
   if (!args.every(x => /^[a-z0-9-]+$/.test(String(x)))) throw Error("Invalid arguments");
   let r = await tools.exec_command({workdir: scriptsDir, cmd: "python -B clean.py " + args.join(" ")});
   while (r.session_id) r = await tools.write_stdin({session_id:r.session_id, chars:""});
-  if (r.exit_code !== 0) throw Error("Operation stopped. Recheck before retrying.");
+  if (r.exit_code !== 0) {
+    try { if (JSON.parse(r.output).error) return r.output; } catch {}
+    return JSON.stringify({error:{code:"helper_failed", reason:"Cleanup helper failed", exit:r.exit_code}});
+  }
   return r.output;
 };
 text(await cleanup(days, run, "preview"));

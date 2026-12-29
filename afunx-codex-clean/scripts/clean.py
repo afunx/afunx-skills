@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -200,7 +201,7 @@ def files_plan(roots, cutoff, expected=None):
                     groups=groups, protected=skipped, digest=signature,
                     fileCleanup=os.name == "nt")
     if expected != signature:
-        raise SystemExit("File selection changed. Preview and confirm again.")
+        raise CleanupError("changed", "File selection changed. Preview and confirm again.")
     removed = size = failed = 0
     for path, (group, before) in files.items():
         try:
@@ -219,13 +220,98 @@ def current():
     return str(uuid.UUID(os.environ["CODEX_THREAD_ID"]))
 
 
+class CleanupError(Exception):
+    def __init__(self, code, reason, **details):
+        super().__init__(reason)
+        self.detail = dict(code=code, reason=reason, **details)
+
+
+def check_state():
+    """Probe sharing only; never open a SQLite connection or touch lock contents."""
+    if os.name != "nt":
+        return
+    import ctypes as ct
+    from ctypes import wintypes as w
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    candidates = [p for p in home.glob("state_*.sqlite") if p.stem[6:].isdigit()]
+    if not candidates:
+        return
+    state = max(candidates, key=lambda p: int(p.stem[6:]))
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    create.restype = w.HANDLE
+    for suffix in ("", "-shm", "-wal"):
+        # GENERIC_READ with all sharing modes; never create or change the file.
+        handle = create(str(state) + suffix, 0x80000000, 7, None, 3, 0, None)
+        if handle != w.HANDLE(-1).value:
+            kernel.CloseHandle(w.HANDLE(handle))
+            continue
+        number = ct.get_last_error()
+        if suffix and number == 2:
+            continue
+        reason = {32: "sharing violation", 33: "lock violation", 5: "access denied",
+                  2: "file disappeared"}.get(number, "open failed")
+        raise CleanupError("state_access", reason, component=state.name + suffix, winerror=number)
+
+
+def cli_error(result):
+    # Never forward raw output. Even the CLI's warnings may contain private paths.
+    text = (result.stderr + b"\n" + result.stdout).decode(errors="replace").lower()
+    reasons = (
+        ("unable to open database file", "SQLite database cannot be opened"),
+        ("database is locked", "SQLite database is locked"),
+        ("database is busy", "SQLite database is busy"),
+        ("permission denied", "permission denied"),
+        ("access is denied", "access denied"),
+        ("failed to start embedded app server", "embedded app server failed to start"),
+        ("not found", "session or required resource not found"),
+        ("no session", "no matching session"),
+        ("not archived", "session is not archived"),
+        ("active turn", "session has an active turn"),
+        ("unexpected argument", "unsupported CLI argument"),
+        ("unrecognized subcommand", "unsupported CLI command"),
+        ("failed to delete session", "CLI could not delete session; no specific cause reported"),
+    )
+    reason = next((msg for pattern, msg in reasons if pattern in text),
+                  "unclassified CLI failure; no safe diagnostic available")
+    try:
+        check_state()
+    except CleanupError as exc:
+        exc.detail["cliExit"] = result.returncode
+        exc.detail["cliReason"] = reason
+        return exc
+    codes = {}
+    for field, pattern in (("osError", r"os error (\d{1,6})\b"),
+                           ("dbCode", r"\(code: (\d{1,6})\)")):
+        match = re.search(pattern, text)
+        if match:
+            codes[field] = int(match.group(1))
+    return CleanupError("cli_failed", reason, cliExit=result.returncode, **codes)
+
+
+def diagnostic(exc):
+    if isinstance(exc, CleanupError):
+        return exc.detail
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return dict(code="timeout", reason="Codex CLI timed out", seconds=exc.timeout)
+    if isinstance(exc, FileNotFoundError):
+        return dict(code="not_found", reason="CLI executable or required file not found", errno=exc.errno)
+    if isinstance(exc, OSError):
+        return dict(code="os_error", reason=type(exc).__name__, errno=exc.errno,
+                    winerror=getattr(exc, "winerror", None))
+    return dict(code="invalid_context", reason="Missing or invalid thread identifier or environment")
+
+
 def delete_session(session):
     if str(uuid.UUID(session)) != session or current() == session:
-        raise SystemExit("Invalid or current session.")
+        raise CleanupError("protected", "Invalid or current session")
+    check_state()
     result = subprocess.run(["codex", "delete", "--force", session],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     if result.returncode:
-        raise SystemExit("Deletion not verified. Stop and refresh the list.")
+        raise cli_error(result)
+    return {"cliExit": 0}
 
 
 def main():
@@ -242,25 +328,33 @@ def main():
         parser.error("Positive days and a preview before cleanup are required.")
     at = now if args.at is None else args.at
     if not 0 <= now - at <= 900:
-        parser.error("Preview expired. Preview and confirm again.")
+        raise CleanupError("expired", "Preview expired. Preview and confirm again.")
     cutoff = at - args.days * 86400
     if args.confirmed_session is not None:
-        delete_session(args.confirmed_session)
+        print(json.dumps(delete_session(args.confirmed_session)))
         return
     result = files_plan(roots(), cutoff, args.confirmed_cache)
     if not applying:
         try:
             result["current"] = current()
-            help_text = subprocess.run(["codex", "delete", "--help"], capture_output=True,
-                                       timeout=15, stdin=subprocess.DEVNULL).stdout
+            check_state()
+            probe = subprocess.run(["codex", "delete", "--help"], capture_output=True,
+                                   timeout=15, stdin=subprocess.DEVNULL)
+            if probe.returncode:
+                raise cli_error(probe)
+            help_text = probe.stdout
             result["supported"] = b"--force" in help_text and b"UUID" in help_text
-        except (KeyError, ValueError, OSError, subprocess.TimeoutExpired):
+            if not result["supported"]:
+                raise CleanupError("unsupported", "Codex CLI lacks delete --force UUID support")
+        except (CleanupError, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             result["supported"] = False
+            result["sessionIssue"] = diagnostic(exc)
     print(json.dumps(dict(at=at, cutoff=cutoff, **result)))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-        raise SystemExit("Stop and recheck: " + type(exc).__name__) from None
+    except (CleanupError, KeyError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({"error": diagnostic(exc)}))
+        raise SystemExit(1) from None

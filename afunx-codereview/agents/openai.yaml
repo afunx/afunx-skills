@@ -1,0 +1,6 @@
+interface:
+  display_name: "AFunx Code Review"
+  short_description: "BMAD review with low-cost staged risk gates"
+
+policy:
+  allow_implicit_invocation: true

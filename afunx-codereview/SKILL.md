@@ -5,6 +5,8 @@ description: Review staged Git changes and draft a commit message when the entir
 
 # AFunx Code Review
 
+Version: v1.0.0
+
 ## Invocation gate
 
 Run this workflow only when the current user message, after removing leading and trailing whitespace, is exactly:

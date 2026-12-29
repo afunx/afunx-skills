@@ -5,7 +5,7 @@ description: "Run only for the standalone command afunx codexclean or afunx code
 
 # AFunx Codex Clean
 
-Version: v1.0.2
+Version: v1.0.3
 
 ## 触发与范围
 
@@ -13,6 +13,7 @@ Version: v1.0.2
 
 - 范围为本机当前 Codex 可列出的所有项目的普通和归档交互会话，以及下述范围内的缓存和临时文件。按预览时刻向前 N × 24 小时，严格早于截止时间才入选。会话取创建和最后更新中较晚的时间，文件取最后修改时间。
 - Windows 文件范围仅限已核验的个人 .codex 下 cache、tmp、.tmp，以及各固定盘根目录或当前用户对应目录下的独立 .codextemp。其他 .codex 根路径可由 AFUNX_CODEX_HOMES 指定。只由脚本按清单筛选，严禁临时扩大范围、删除目录或扫描系统临时目录。保留插件、锁、链接、占用中及不能独占复核的文件。其他系统文件清理不可用时明确告知。
+- 在上述 tmp、.tmp 和 .codextemp 临时目录中，白名单包含 Android 构建、图像和性能分析文件（.apk、.so、.rgba、.pftrace、.dex、.aab、.apks、.aar），扩展名不区分大小写。仍须通过时间和保护检查，预览后单独确认才可删除。
 - 保护当前、置顶、运行中及状态不明的会话。不可确认当前线程、置顶列表、分页或 CLI 删除能力时，不删除会话。会话列表缺少的记录不能推测补齐。文件跳过链接、重解析点和多重硬链接。
 - 不碰账号、配置、项目、其他目录、SQLite 或会话文件。不得手动删 JSONL、改数据库或将归档冒充删除。只通过 Codex 官方 CLI 删除已核准 UUID。不要打印会话内容、标题、ID、路径明细或凭据。
 

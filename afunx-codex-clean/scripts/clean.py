@@ -76,7 +76,8 @@ PROTECTED = {"marketplaces", "bundled-marketplaces", "plugins", "node_modules",
              "site-packages", ".git", ".venv", "venv", "skills", "sessions", "attachments"}
 TEMP_TYPES = {".tmp", ".temp", ".part", ".log", ".trace", ".png", ".jpg",
               ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".webm", ".txt", ".csv",
-              ".json", ".jsonl", ".html", ".xml", ".zip", ".wav", ".bin"}
+              ".json", ".jsonl", ".html", ".xml", ".zip", ".wav", ".bin",
+              ".apk", ".so", ".rgba", ".pftrace", ".dex", ".aab", ".apks", ".aar"}
 RESERVED = {"auth.json", "config.toml", "session_index.jsonl", "credentials.json"}
 
 

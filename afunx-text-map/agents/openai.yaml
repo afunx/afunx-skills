@@ -1,0 +1,7 @@
+interface:
+  display_name: "AFunx 文案映射"
+  short_description: "按关键词执行或查看固定文案，通过 GitHub 维护共享词表"
+  default_prompt: "$afunx-text-map list"
+
+policy:
+  allow_implicit_invocation: true
